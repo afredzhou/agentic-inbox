@@ -10,18 +10,12 @@ import * as schema from "../db/schema";
 import { Folders } from "../../shared/folders";
 import type { Env } from "../types";
 import { applyMigrations, mailboxMigrations } from "./migrations";
-
-/**
- * SQL expression to normalize email subjects by stripping common
- * reply/forward prefixes (Re:, Fwd:, FW:, AW:, WG:, Réf:, SV:).
- * Used for conversation grouping. Hardcoded to the `subject` column.
- */
-const NORMALIZED_SUBJECT_SQL = `LOWER(TRIM(
-	REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-		LOWER(subject),
-		'aw: ', ''), 'wg: ', ''), 'réf: ', ''), 'sv: ', ''),
-		're: ', ''), 'fwd: ', ''), 'fw: ', '')
-))`;
+import {
+	assignConversationIds,
+	conversationIdForNewMessage,
+	counterpartOf,
+	type ConversationRow,
+} from "../lib/conversation";
 
 /**
  * Aggregate distinct thread participants as "Name <address>" (or a bare
@@ -32,49 +26,6 @@ const PARTICIPANTS_SQL = `GROUP_CONCAT(DISTINCT CASE
 	WHEN sender_name IS NOT NULL AND sender_name != ''
 	THEN REPLACE(REPLACE(REPLACE(sender_name, ',', ' '), '<', ' '), '>', ' ') || ' <' || sender || '>'
 	ELSE sender END)`;
-
-/**
- * Gmail-style conversation grouping, as CTEs ending in one named `keyed`.
- *
- * Every message gets a `conversation_id`, decided in two steps:
- * 1. Explicit threading wins: all messages sharing a thread id always belong
- *    together, even if one of them has no subject or the subject changed.
- * 2. Threads are then merged with each other by normalized subject plus the
- *    other party (the sender for received mail, the first recipient for Sent
- *    and Drafts, with merged contact addresses counted as one person), so
- *    replies without usable threading headers still join the conversation.
- *
- * A thread takes the key of its earliest message that has a subject; a thread
- * with no subject at all is keyed by its thread id.
- */
-const COUNTERPART_SQL = `LOWER(TRIM(CASE
-	WHEN folder_id IN ('${Folders.SENT}', '${Folders.DRAFT}') THEN
-		CASE WHEN INSTR(recipient, ',') > 0
-			THEN SUBSTR(recipient, 1, INSTR(recipient, ',') - 1)
-			ELSE COALESCE(recipient, '') END
-	ELSE COALESCE(sender, '') END))`;
-
-const KEYED_CTE = `keyed_base AS (
-	SELECT m.*,
-		COALESCE(m.thread_id, m.id) AS tkey,
-		CASE WHEN m.ns != ''
-			THEN m.ns || char(31) || COALESCE(a.canonical, m.cp) END AS subject_key
-	FROM (
-		SELECT emails.*, ${NORMALIZED_SUBJECT_SQL} AS ns, ${COUNTERPART_SQL} AS cp
-		FROM emails
-	) m
-	LEFT JOIN contact_aliases a ON a.email = m.cp
-), keyed AS (
-	SELECT b.*,
-		COALESCE(
-			FIRST_VALUE(b.subject_key) OVER (
-				PARTITION BY b.tkey
-				ORDER BY (b.subject_key IS NULL), b.date, b.id
-			),
-			b.tkey
-		) AS conversation_id
-	FROM keyed_base b
-)`;
 
 const ALLOWED_SORT_COLUMNS = [
 	"id",
@@ -190,55 +141,104 @@ export class MailboxDO extends DurableObject<Env> {
 	}
 
 	/**
-	 * One-time backfill of the materialized `conversation_id` column so
-	 * subsequent reads use `idx_emails_conversation_id` instead of scanning
-	 * the entire emails table via KEYED_CTE on every request.
+	 * Set once the materialized `conversation_id` column is filled for every
+	 * message. Reads that depend on it must not run before that: rows still
+	 * holding NULL would silently vanish from the list.
+	 */
+	#convIdsReady = false;
+
+	#ensureConversationIds() {
+		if (this.#convIdsReady) return;
+		this.#backfillConversationIds();
+		if (!this.#convIdsReady) {
+			// Fail loudly. An empty list would look like the mail was deleted.
+			throw new Error(
+				"The mailbox index is still being built. Your emails are safe; please retry in a moment.",
+			);
+		}
+	}
+
+	/**
+	 * One-time backfill of the materialized `conversation_id` column. It reads
+	 * the table once, groups in memory and writes only rows whose value changed,
+	 * instead of re-running a table-wide SQL grouping for every row.
 	 */
 	#backfillConversationIds() {
-		const KEY = "conversation_ids_backfilled_v1";
+		const KEY = "conversation_ids_backfilled_v2";
 		try {
-			if (this.ctx.storage.kv.get(KEY)) return;
+			if (this.ctx.storage.kv.get(KEY)) {
+				this.#convIdsReady = true;
+				return;
+			}
 			this.#recomputeAllConversationIds();
 			this.ctx.storage.kv.put(KEY, true);
+			this.#convIdsReady = true;
 		} catch (err) {
 			console.error("conversation_id backfill failed", err);
 		}
 	}
 
-	/** Recompute materialized conversation_id for all emails (used once on backfill and on contact merge/unmerge). */
-	#recomputeAllConversationIds() {
-		this.ctx.storage.sql.exec(
-			`WITH ${KEYED_CTE}
-			UPDATE emails
-			SET conversation_id = (SELECT k.conversation_id FROM keyed k WHERE k.id = emails.id)
-			WHERE id IN (SELECT id FROM keyed)`,
-		);
+	#loadAliases(): Map<string, string> {
+		const rows = [
+			...this.ctx.storage.sql.exec("SELECT email, canonical FROM contact_aliases"),
+		] as { email: string; canonical: string }[];
+		return new Map(rows.map((r) => [r.email, r.canonical]));
 	}
 
-	/** Compute conversation_id for a newly inserted email using indexed lookups (0-2 rows read). */
+	/** Recompute `conversation_id` for every email (backfill, contact merge/unmerge). */
+	#recomputeAllConversationIds() {
+		const aliases = this.#loadAliases();
+		const rows = [
+			...this.ctx.storage.sql.exec(
+				"SELECT id, thread_id, subject, folder_id, sender, recipient, date, conversation_id FROM emails",
+			),
+		] as unknown as (ConversationRow & { conversation_id: string | null })[];
+		const next = assignConversationIds(rows, aliases);
+		const changed = rows.filter((r) => r.conversation_id !== next.get(r.id));
+		if (changed.length === 0) return;
+		this.ctx.storage.transactionSync(() => {
+			for (const r of changed) {
+				this.ctx.storage.sql.exec(
+					"UPDATE emails SET conversation_id = ?1 WHERE id = ?2",
+					next.get(r.id)!,
+					r.id,
+				);
+			}
+		});
+	}
+
+	/** Conversation id for a newly inserted email, using indexed lookups only. */
 	#computeConversationId(folderId: string, email: EmailData): string {
-		const tkey = email.thread_id || email.id;
-		if (email.thread_id) {
-			const existing = [
-				...this.ctx.storage.sql.exec(
-					"SELECT conversation_id FROM emails WHERE thread_id = ?1 AND conversation_id IS NOT NULL ORDER BY date ASC, id ASC LIMIT 1",
-					email.thread_id,
-				),
-			][0] as { conversation_id: string } | undefined;
-			if (existing?.conversation_id) return existing.conversation_id;
+		const cp = counterpartOf(folderId, email.sender, email.recipient);
+		const aliases = new Map([[cp, this.#canonicalOf(cp)]]);
+		const existing = email.thread_id
+			? ([
+					...this.ctx.storage.sql.exec(
+						"SELECT conversation_id FROM emails WHERE thread_id = ?1 AND conversation_id IS NOT NULL ORDER BY date ASC, id ASC LIMIT 1",
+						email.thread_id,
+					),
+				][0] as { conversation_id: string } | undefined)
+			: undefined;
+		const decision = conversationIdForNewMessage(
+			{
+				id: email.id,
+				thread_id: email.thread_id ?? null,
+				subject: email.subject,
+				folder_id: folderId,
+				sender: email.sender,
+				recipient: email.recipient,
+			},
+			existing?.conversation_id ?? null,
+			aliases,
+		);
+		if (decision.rekeyFrom) {
+			this.ctx.storage.sql.exec(
+				"UPDATE emails SET conversation_id = ?1 WHERE conversation_id = ?2",
+				decision.id,
+				decision.rekeyFrom,
+			);
 		}
-		const ns = (email.subject || "")
-			.toLowerCase()
-			.replace(/^(?:(?:aw|wg|réf|sv|re|fwd|fw):\s*)+/g, "")
-			.trim();
-		if (!ns) return tkey;
-		const rawCp =
-			folderId === Folders.SENT || folderId === Folders.DRAFT
-				? (email.recipient || "").split(",")[0]
-				: email.sender || "";
-		const cp = rawCp.trim().toLowerCase();
-		const canonical = this.#canonicalOf(cp);
-		return `${ns}\x1f${canonical}`;
+		return decision.id;
 	}
 
 	/**
@@ -462,6 +462,8 @@ export class MailboxDO extends DurableObject<Env> {
 		const folderId = this.#resolveFolderId(folder);
 		if (!folderId) return [];
 
+		this.#ensureConversationIds();
+
 		const cacheKey = `${folderId}:${page}:${limit}:${filter || "all"}`;
 		const cached = this.#threadedCache.get(cacheKey);
 		if (cached) return cached;
@@ -590,6 +592,7 @@ export class MailboxDO extends DurableObject<Env> {
 		if (cached !== undefined) return cached;
 
 		const isDraftFolder = folderId === Folders.DRAFT;
+		if (!isDraftFolder) this.#ensureConversationIds();
 		let total = 0;
 
 		if (isDraftFolder) {
@@ -708,6 +711,7 @@ export class MailboxDO extends DurableObject<Env> {
 	 * using the indexed `conversation_id` column.
 	 */
 	async getConversationEmails(emailId: string) {
+		this.#ensureConversationIds();
 		const self = [
 			...this.ctx.storage.sql.exec("SELECT conversation_id FROM emails WHERE id = ?1", emailId),
 		][0] as { conversation_id: string | null } | undefined;
@@ -724,6 +728,7 @@ export class MailboxDO extends DurableObject<Env> {
 
 	/** Ids of the conversation containing `emailId`, plus those in the same folder as it. */
 	#conversationScope(emailId: string): { all: string[]; sameFolder: string[]; folderId: string | null } {
+		this.#ensureConversationIds();
 		const self = [
 			...this.ctx.storage.sql.exec("SELECT folder_id, conversation_id FROM emails WHERE id = ?1", emailId),
 		][0] as { folder_id: string; conversation_id: string | null } | undefined;
@@ -864,6 +869,7 @@ export class MailboxDO extends DurableObject<Env> {
 
 	/** Mark every unread message of the conversation containing `emailId` as read. */
 	async markConversationRead(emailId: string) {
+		this.#ensureConversationIds();
 		const self = [
 			...this.ctx.storage.sql.exec("SELECT conversation_id FROM emails WHERE id = ?1", emailId),
 		][0] as { conversation_id: string | null } | undefined;
